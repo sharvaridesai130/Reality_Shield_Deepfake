@@ -83,30 +83,27 @@ pip install -r backend/requirements.txt
 
 This installs FastAPI, OpenCV, NumPy, Pillow, Librosa, PyTorch, and other packages used for local inference.
 
-### 4. Add reference data (required for accurate scans)
+### 4. Reference data (included in the repository)
 
-Reference files are **not** stored in Git (see `.gitignore`). Each new machine needs its own copy under `data/raw/`:
+This repo ships with sample reference media under `data/raw/` and processed outputs under `data/processed/`. After you clone, these folders are already present—no manual copy step is required for the default dataset.
 
 ```text
-data/raw/
-  images/     real_*.jpg, fake_*.jpg  (or .png / .webp)
-  videos/     real_*.mp4, fake_*.mp4
-  audios/     real_*.wav, fake_*.wav  (or .mp3)
+data/
+  raw/
+    images/     real_*.jpg, fake_*.jpg
+    videos/     real_*.mp4, fake_*.mp4
+    audios/     real_*.wav, fake_*.wav
+  processed/    preprocessed samples and CSV feature files
+  metadata.csv
+  sample_data.csv
 ```
 
-**Naming rules:**
+**Naming rules** (when you add your own files):
 
-- Files must start with `real_` or `fake_` (case-insensitive extension).
+- Files must start with `real_` or `fake_`.
 - Include **both** real and fake examples in each folder; the backend builds centroids from these labels.
-- Aim for at least **10+ files per label per modality** for stable results (20 per side is a good target).
 
-**Ways to populate reference data on a new machine:**
-
-1. Copy `data/raw/` from a machine that already works (USB, cloud drive, zip).
-2. Run your own preprocessing/training pipeline and export samples into `data/raw/`.
-3. Add your own labeled deepfake/real clips using the naming convention above.
-
-Without `data/raw/`, the API will fail at startup or during analysis with a “reference data not found” style error.
+If you replace the dataset, keep the same naming convention. Without `data/raw/`, analysis will fail with a “reference data not found” error.
 
 ### 5. Optional environment file
 
@@ -259,7 +256,7 @@ Static files are output to `frontend/dist/`. Serve them with any static host; se
 - If the backend port changes, **restart the frontend**.
 - The dev server proxies `/api/*` to the backend when configured via Vite.
 - **Scan history is in-memory** and clears when the backend restarts.
-- Do not commit `.env`, `data/raw/`, uploads, or secrets.
+- Do not commit `.env`, local uploads, or secrets.
 
 ---
 
@@ -282,10 +279,9 @@ Static files are output to `frontend/dist/`. Serve them with any static host; se
 
 To hand off to a teammate or run on a second machine:
 
-1. Push your code to GitHub (do **not** push `data/raw/` or `.env`).
-2. Share reference data separately (zip, drive, or internal storage) if they need the same calibration as your machine.
-3. Send them this README’s **“Set Up On Another Local Machine”** section.
-4. They clone → venv → `pip install -r backend/requirements.txt` → copy `data/raw/` → run backend + frontend.
+1. Push your code to GitHub (do **not** push `.env` or secrets). The `data/` reference set is tracked in this repository.
+2. Send them this README’s **“Set Up On Another Local Machine”** section.
+3. They clone → venv → `pip install -r backend/requirements.txt` → run backend + frontend (dataset comes from the clone).
 
 ---
 

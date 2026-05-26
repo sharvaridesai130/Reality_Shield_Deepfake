@@ -163,8 +163,6 @@ __pypackages__/
 *.pkl
 *.onnx
 
-data/raw/
-data/processed/
 data/interim/
 data/external/
 *.csv
@@ -225,7 +223,19 @@ models/saved_models/
 *.pkl
 logs/
 notebooks/.ipynb_checkpoints/
--e 
+
+# Reference dataset included in repo (overrides global media/csv ignores)
+!data/raw/
+!data/raw/**
+!data/processed/
+!data/processed/**
+!data/*.csv
+!data/**/*.csv
+!data/**/*.jpg
+!data/**/*.jpeg
+!data/**/*.mp4
+!data/**/*.wav
+
 # Environment files
 *.env
 *.env.*
