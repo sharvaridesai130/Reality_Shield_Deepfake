@@ -1,116 +1,73 @@
-# Reality Shield
+# Reality Shield (Multimodel Deepfake Detector)
 
-Reality Shield is a FastAPI + React application for checking image, video, and audio content. The backend exposes analysis, health, analytics, and in-memory scan-history APIs. The frontend is a Vite React app.
+Reality Shield is a **FastAPI + React** web app for checking whether uploaded **images**, **videos**, or **audio** clips look **REAL** or **FAKE** (AI-generated or manipulated). Analysis runs **locally** on your machine: the backend compares uploads to reference samples in `data/raw/` and returns a verdict, confidence score, and detailed findings.
+
+## What This Project Does
+
+| Modality | How it is analyzed |
+|----------|-------------------|
+| **Image** | Visual features (color, texture, gradients) matched against real/fake reference images |
+| **Video** | Up to 24 frames sampled per clip, per-frame matching, whole-clip similarity, and temporal stability cues |
+| **Audio** | Librosa spectral/MFCC features matched against real/fake reference audio |
+
+The UI shows scan history, analytics, and (for video) a per-frame breakdown with thumbnails.
+
+## Recent Updates (Video Analysis)
+
+Earlier versions often returned **INCONCLUSIVE** for videos because verdict logic used a wide “uncertain” band (roughly 42%–58% fake score).
+
+**Current behavior:**
+
+- **Whole-clip classification** — The full video feature vector is classified the same way as images and audio.
+- **Smarter frame voting** — Up to **24 frames** per video; frame labels (REAL/FAKE) drive the vote, not only raw probabilities.
+- **Merged scoring** — Combines video-level similarity, weighted frame scores, median frame score, vote ratio, and distance to real/fake clusters.
+- **Temporal cues** — Brightness flicker, sharpness instability, and motion inconsistency slightly influence the fake score.
+- **Clear REAL/FAKE results** — Borderline uploads resolve to REAL or FAKE using the reference classifier. **INCONCLUSIVE** is reserved for strong disagreement between whole-clip and frame-level signals, or when no frames can be read.
+
+**For best video accuracy:** add quality reference videos under `data/raw/videos/` (see below) and upload short clips with a visible face, stable camera, and moderate compression.
+
+---
 
 ## Prerequisites
 
-Install these before running the project on a new machine:
+Install on any new machine before cloning:
 
-- Git
-- Python 3.10 or newer
-- Node.js 18 or newer with npm
+| Tool | Version |
+|------|---------|
+| **Git** | Latest stable |
+| **Python** | 3.10 or newer (3.11+ recommended) |
+| **Node.js** | 18 or newer with **npm** |
 
-## Execute The Project
+Optional (for training the full ML pipeline only):
 
-Use the option that matches what you want to run.
+- `requirements.txt` + `requirements-ml.txt` at the project root
+- Enough disk space for datasets and `models/saved_models/`
 
-### Option 1: Run The Single ML Pipeline
+---
 
-This runs the complete model pipeline from the command line. It generates synthetic data, trains/evaluates the models, saves model files, and writes the evaluation report.
+## Set Up On Another Local Machine (Step by Step)
 
-Windows PowerShell:
-
-```powershell
-cd Reality_Shield
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-pip install -r requirements-ml.txt
-$env:PYTHONIOENCODING="utf-8"
-python complete_pipeline.py
-```
-
-If you are using the existing local virtual environment in this repository, you can run:
-
-```powershell
-$env:PYTHONIOENCODING="utf-8"
-.\.venv\Scripts\python.exe complete_pipeline.py
-```
-
-Output files:
-
-- Trained models: `models/saved_models`
-- Evaluation report: `reports/model_evaluation_results.csv`
-
-### Option 2: Run The Frontend Only
-
-This starts the Vite React app. The page will load, but upload/API features need the backend unless the app is changed to use only local/static data.
-
-```powershell
-cd Reality_Shield\frontend
-npm install
-npm run dev
-```
-
-Open the URL shown by Vite, usually:
-
-```text
-http://localhost:5173
-```
-
-### Option 3: Run The Full Web App
-
-Use this when you want the frontend and backend API working together.
-
-Terminal 1, start the backend:
-
-```powershell
-cd Reality_Shield
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r backend/requirements.txt
-python backend/run_local.py
-```
-
-The backend starts on `http://127.0.0.1:8000` when that port is free. If the port is busy, it chooses the next available port and writes the API URL to `frontend/.env.local`.
-
-Terminal 2, start the frontend:
-
-```powershell
-cd Reality_Shield\frontend
-npm install
-npm run dev
-```
-
-Open:
-
-```text
-http://localhost:5173
-```
-
-## Run From Scratch
-
-Open PowerShell or a terminal and follow these steps.
+Follow these steps when you clone the repo on a **new PC**, laptop, or teammate’s machine.
 
 ### 1. Clone the repository
 
 ```powershell
-git clone https://github.com/akshayRkamble/Reality_Shield.git
-cd Reality_Shield
+git clone https://github.com/akshayRkamble/Reality_Shield_Deepfake.git
+cd Reality_Shield_Deepfake
 ```
 
-### 2. Create and activate a Python virtual environment
+If you use a different remote or folder name (for example `Multimodel-Deepkafe-main`), `cd` into that folder instead. All commands below assume you are in the **project root** (where `backend/` and `frontend/` live).
 
-Windows PowerShell:
+### 2. Create a Python virtual environment
+
+**Windows (PowerShell):**
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-macOS or Linux:
+**macOS / Linux:**
 
 ```bash
 python3 -m venv .venv
@@ -124,17 +81,46 @@ python -m pip install --upgrade pip
 pip install -r backend/requirements.txt
 ```
 
-### 4. Optional: create a `.env` file
+This installs FastAPI, OpenCV, NumPy, Pillow, Librosa, PyTorch, and other packages used for local inference.
 
-Create `.env` in the project root only if you need to configure the optional LLM key:
+### 4. Add reference data (required for accurate scans)
+
+Reference files are **not** stored in Git (see `.gitignore`). Each new machine needs its own copy under `data/raw/`:
+
+```text
+data/raw/
+  images/     real_*.jpg, fake_*.jpg  (or .png / .webp)
+  videos/     real_*.mp4, fake_*.mp4
+  audios/     real_*.wav, fake_*.wav  (or .mp3)
+```
+
+**Naming rules:**
+
+- Files must start with `real_` or `fake_` (case-insensitive extension).
+- Include **both** real and fake examples in each folder; the backend builds centroids from these labels.
+- Aim for at least **10+ files per label per modality** for stable results (20 per side is a good target).
+
+**Ways to populate reference data on a new machine:**
+
+1. Copy `data/raw/` from a machine that already works (USB, cloud drive, zip).
+2. Run your own preprocessing/training pipeline and export samples into `data/raw/`.
+3. Add your own labeled deepfake/real clips using the naming convention above.
+
+Without `data/raw/`, the API will fail at startup or during analysis with a “reference data not found” style error.
+
+### 5. Optional environment file
+
+Create `.env` in the project root only if you use optional cloud/LLM integrations:
 
 ```env
 EMERGENT_LLM_KEY=your_api_key_here
 ```
 
-Do not commit real API keys or secrets.
+Do **not** commit real API keys. Local image/video/audio scanning works without this key.
 
-### 5. Start the backend
+### 6. Start the backend (Terminal 1)
+
+From the project root, with the virtual environment activated:
 
 ```powershell
 python backend/run_local.py
@@ -142,43 +128,119 @@ python backend/run_local.py
 
 The backend:
 
-- Starts on `http://127.0.0.1:8000` when that port is free
-- Chooses the next free port if `8000` is busy
-- Writes the API URL to `frontend/.env.local`
+- Listens on `http://127.0.0.1:8000` when that port is free
+- Picks the next free port if `8000` is busy
+- Writes `frontend/.env.local` with `VITE_BACKEND_URL=http://127.0.0.1:<port>`
 
-Keep this terminal running.
+Leave this terminal open.
 
-### 6. Install and start the frontend
-
-Open a second terminal:
+### 7. Install and start the frontend (Terminal 2)
 
 ```powershell
-cd Reality_Shield\frontend
+cd frontend
 npm install
 npm run dev
 ```
 
-On macOS or Linux:
+**macOS / Linux:** same commands from the `frontend` directory.
 
-```bash
-cd Reality_Shield/frontend
-npm install
-npm run dev
-```
-
-Open the local URL shown by Vite, usually:
+Open the URL Vite prints, usually:
 
 ```text
 http://localhost:5173
 ```
 
-## Important Local Development Notes
+### 8. Verify the stack
 
-- Start the backend before the frontend so `frontend/.env.local` is created with the correct backend URL.
-- If the backend port changes, stop and restart the frontend.
-- The frontend proxies `/api/*` requests to the backend.
-- Scan history is kept in memory and resets when the backend restarts.
-- Uploaded files and generated local data should not be committed unless intentionally needed.
+1. Backend health: open `http://127.0.0.1:8000/api/health` in a browser (use your actual port if different).
+2. In the web UI: choose **Image**, **Video**, or **Voice**, upload a file, and run a scan.
+3. Check **REAL** or **FAKE** with a confidence percentage and details. Video scans also show per-frame results.
+
+---
+
+## How To Use The Web App (Daily Workflow)
+
+1. **Start backend first**, then **frontend** (so `.env.local` points to the correct API).
+2. Open `http://localhost:5173`.
+3. Select a media type tab: **Image**, **Video**, or **Voice**.
+4. Click upload and choose a file:
+   - Images: JPEG, PNG, WEBP
+   - Video: MP4 and other formats OpenCV can read
+   - Audio: WAV, MP3, etc. (Librosa; WAV is most reliable)
+5. Submit the scan and read the result card:
+   - **Verdict:** REAL, FAKE, or INCONCLUSIVE (rare for video after the latest logic)
+   - **Confidence** and **risk level**
+   - **Artifacts** and recommendations
+   - **Video:** frame-by-frame thumbnails and labels
+6. Recent scans appear in history/analytics until you **restart the backend** (history is in-memory only).
+
+---
+
+## Run Modes (Quick Reference)
+
+### Full web app (recommended)
+
+| Terminal | Command |
+|----------|---------|
+| 1 | `python backend/run_local.py` (from project root, venv active) |
+| 2 | `cd frontend` → `npm install` → `npm run dev` |
+
+### Frontend only
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+The UI loads, but uploads fail until the backend is running.
+
+### ML training pipeline (optional)
+
+Trains/evaluates models and writes reports; not required for the upload UI.
+
+```powershell
+python -m pip install -r requirements.txt -r requirements-ml.txt
+$env:PYTHONIOENCODING="utf-8"   # Windows; optional encoding fix
+python complete_pipeline.py
+```
+
+Outputs:
+
+- `models/saved_models/` — saved model weights
+- `reports/model_evaluation_results.csv` — evaluation metrics
+
+---
+
+## API Endpoints
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/health` | Health check |
+| POST | `/api/analyze/image` | Upload image (`multipart/form-data`, field `file`) |
+| POST | `/api/analyze/video` | Upload video |
+| POST | `/api/analyze/audio` | Upload audio |
+| GET | `/api/scans` | Recent scan history |
+| GET | `/api/scans/{scan_id}` | Single scan detail |
+| GET | `/api/analytics` | Dashboard counts |
+| GET | `/api/performance` | Model performance summary from CSV reports |
+
+---
+
+## Project Layout
+
+```text
+backend/
+  server.py          # FastAPI app and local REAL/FAKE logic
+  run_local.py       # Starts API and writes frontend/.env.local
+frontend/
+  src/AppNew.jsx     # Main UI
+data/raw/            # Reference samples (you provide on each machine)
+models/saved_models/ # Optional trained weights
+reports/             # Evaluation CSVs (optional)
+```
+
+---
 
 ## Build Frontend For Production
 
@@ -187,11 +249,47 @@ cd frontend
 npm run build
 ```
 
-The production files are generated in `frontend/dist`.
+Static files are output to `frontend/dist/`. Serve them with any static host; set `VITE_BACKEND_URL` to your deployed API URL at build time if needed.
+
+---
+
+## Important Notes
+
+- **Start the backend before the frontend** so `frontend/.env.local` has the correct API URL.
+- If the backend port changes, **restart the frontend**.
+- The dev server proxies `/api/*` to the backend when configured via Vite.
+- **Scan history is in-memory** and clears when the backend restarts.
+- Do not commit `.env`, `data/raw/`, uploads, or secrets.
+
+---
 
 ## Troubleshooting
 
-- If the frontend cannot reach the API, check `frontend/.env.local` and restart the frontend.
-- If `pip install` fails, make sure your Python version is supported and your virtual environment is active.
-- If `npm install` fails, delete `frontend/node_modules` and run `npm install` again.
-- If a port is already in use, `backend/run_local.py` will automatically try the next available backend port.
+| Problem | What to try |
+|---------|-------------|
+| Frontend cannot reach API | Check `frontend/.env.local`, confirm backend is running, restart frontend |
+| `pip install` fails | Use Python 3.10+, activate `.venv`, upgrade pip |
+| `npm install` fails | Delete `frontend/node_modules`, run `npm install` again |
+| Port 8000 in use | `run_local.py` auto-picks the next port; restart frontend after backend starts |
+| “Reference data directory not found” | Create `data/raw/images`, `videos`, `audios` with `real_*` and `fake_*` files |
+| Video always INCONCLUSIVE | Add more reference videos; use shorter clips with clear faces; restart backend after updating `server.py` |
+| No frames extracted | Try another codec/format (MP4 H.264), longer clip, or less corrupted file |
+| Audio analysis fails | Prefer WAV; install codecs or ensure `librosa`/`soundfile` can read the file |
+
+---
+
+## Sharing The Project With Others
+
+To hand off to a teammate or run on a second machine:
+
+1. Push your code to GitHub (do **not** push `data/raw/` or `.env`).
+2. Share reference data separately (zip, drive, or internal storage) if they need the same calibration as your machine.
+3. Send them this README’s **“Set Up On Another Local Machine”** section.
+4. They clone → venv → `pip install -r backend/requirements.txt` → copy `data/raw/` → run backend + frontend.
+
+---
+
+## License & Repository
+
+- Git remote: `https://github.com/akshayRkamble/Reality_Shield_Deepfake.git`
+- For issues or updates, use your fork or the main repository on GitHub.

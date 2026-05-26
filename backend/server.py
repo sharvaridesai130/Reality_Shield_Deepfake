@@ -313,10 +313,10 @@ def extract_video_feature_vector(video_path: str) -> tuple[np.ndarray | None, li
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        return None, []
+        return None, [], []
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    sample_count = min(16, total_frames) if total_frames > 0 else 0
+    sample_count = min(24, total_frames) if total_frames > 0 else 0
     if sample_count == 0:
         cap.release()
         return None, [], []
@@ -571,6 +571,66 @@ def analyze_audio_local(file_path: str) -> dict:
         "recommendation": "Use speech clips with a few seconds of stable voice content for stronger audio matching against the local reference set."
     }
 
+
+def resolve_video_verdict(
+    video_classification: dict,
+    combined_fake_score: float,
+    fake_vote_ratio: float,
+    brightness_std: float,
+    sharpness_std: float,
+    motion_std: float,
+) -> tuple[str, float, float]:
+    """Merge video-level reference match, per-frame votes, and temporal cues into a verdict."""
+    video_verdict = video_classification["verdict"]
+    video_confidence = float(video_classification["confidence"])
+    video_fake_prob = float(video_classification["fake_probability"])
+
+    temporal_bias = 0.0
+    if brightness_std > 25:
+        temporal_bias += 0.03
+    if sharpness_std > 150:
+        temporal_bias += 0.03
+    if motion_std > 20:
+        temporal_bias += 0.04
+
+    merged_fake_score = min(
+        1.0,
+        max(
+            0.0,
+            combined_fake_score * 0.50 + video_fake_prob * 0.40 + temporal_bias * 0.10,
+        ),
+    )
+
+    frame_majority_fake = fake_vote_ratio >= 0.5
+    strong_fake = merged_fake_score >= 0.56 and (frame_majority_fake or video_verdict == "FAKE")
+    strong_real = merged_fake_score <= 0.44 and (not frame_majority_fake or video_verdict == "REAL")
+
+    if strong_fake:
+        confidence = max(merged_fake_score, video_confidence if video_verdict == "FAKE" else merged_fake_score)
+        return "FAKE", min(confidence, 0.99), merged_fake_score
+
+    if strong_real:
+        confidence = max(1.0 - merged_fake_score, video_confidence if video_verdict == "REAL" else 1.0 - merged_fake_score)
+        return "REAL", min(confidence, 0.99), merged_fake_score
+
+    video_strong = video_confidence >= 0.58
+    frames_strong_fake = fake_vote_ratio >= 0.65
+    frames_strong_real = fake_vote_ratio <= 0.35
+    if video_strong and (
+        (video_verdict == "FAKE" and frames_strong_real)
+        or (video_verdict == "REAL" and frames_strong_fake)
+    ):
+        if 0.46 <= merged_fake_score <= 0.54:
+            return "INCONCLUSIVE", 0.5, merged_fake_score
+
+    if merged_fake_score >= 0.50 or (video_verdict == "FAKE" and frame_majority_fake):
+        confidence = max(merged_fake_score, video_confidence if video_verdict == "FAKE" else merged_fake_score)
+        return "FAKE", min(max(confidence, 0.52), 0.95), merged_fake_score
+
+    confidence = max(1.0 - merged_fake_score, video_confidence if video_verdict == "REAL" else 1.0 - merged_fake_score)
+    return "REAL", min(max(confidence, 0.52), 0.95), merged_fake_score
+
+
 def analyze_video_local(file_path: str) -> dict:
     feature_vector, frame_vectors, frame_indices = extract_video_feature_vector(file_path)
     if feature_vector is None or not frame_vectors:
@@ -586,6 +646,7 @@ def analyze_video_local(file_path: str) -> dict:
         }
 
     model = build_reference_model("video", extract_video_feature_vector)
+    video_classification = classify_with_reference_model(feature_vector, model)
     frame_model = project_reference_model(model, int(frame_vectors[0].shape[0]))
     frame_images = extract_video_frames_b64(file_path, max_frames=None, indices=frame_indices)
     # Per-frame analysis
@@ -617,35 +678,36 @@ def analyze_video_local(file_path: str) -> dict:
     frame_confidences = [max(float(frame["confidence"]), 1.0) for frame in frame_results]
     weighted_fake_prob = sum(p * w for p, w in zip(frame_fake_probs, frame_confidences)) / (sum(frame_confidences) or 1.0)
     median_fake_prob = float(statistics.median(frame_fake_probs))
-    fake_vote_ratio = sum(1 for prob in frame_fake_probs if prob >= 50.0) / len(frame_fake_probs)
+    fake_vote_ratio = sum(1 for frame in frame_results if frame["label"] == "FAKE") / len(frame_results)
 
-    real_distance = float(np.linalg.norm(feature_vector - model["real_centroid"]) / model["real_spread"])
-    fake_distance = float(np.linalg.norm(feature_vector - model["fake_centroid"]) / model["fake_spread"])
+    real_distance = float(video_classification["real_distance"])
+    fake_distance = float(video_classification["fake_distance"])
     distance_fake_score = fake_distance / (real_distance + fake_distance + 1e-6)
+    video_fake_prob = float(video_classification["fake_probability"])
 
     combined_fake_score = (
-        (weighted_fake_prob / 100.0) * 0.42
-        + (median_fake_prob / 100.0) * 0.18
+        video_fake_prob * 0.30
+        + (weighted_fake_prob / 100.0) * 0.28
+        + (median_fake_prob / 100.0) * 0.17
         + fake_vote_ratio * 0.15
-        + distance_fake_score * 0.25
+        + distance_fake_score * 0.10
     )
-
-    # Be conservative: borderline clips are marked inconclusive instead of forcing a fake verdict.
-    if combined_fake_score >= 0.58 and fake_vote_ratio >= 0.5:
-        overall_verdict = "FAKE"
-        overall_confidence = combined_fake_score
-    elif combined_fake_score <= 0.42 and fake_vote_ratio <= 0.6:
-        overall_verdict = "REAL"
-        overall_confidence = 1.0 - combined_fake_score
-    else:
-        overall_verdict = "INCONCLUSIVE"
-        overall_confidence = 0.5
 
     brightness_std = float(feature_vector[-5])
     sharpness_std = float(feature_vector[-4])
     motion_mean = float(feature_vector[-3])
     motion_std = float(feature_vector[-2])
     sampled_frames = int(feature_vector[-1])
+
+    overall_verdict, overall_confidence, merged_fake_score = resolve_video_verdict(
+        video_classification,
+        combined_fake_score,
+        fake_vote_ratio,
+        brightness_std,
+        sharpness_std,
+        motion_std,
+    )
+
     artifacts_detected = []
     if brightness_std > 20:
         artifacts_detected.append("brightness flicker")
@@ -656,24 +718,42 @@ def analyze_video_local(file_path: str) -> dict:
     if overall_verdict == "FAKE":
         artifacts_detected.append("reference-matched temporal anomaly")
 
+    fake_frame_count = sum(1 for frame in frame_results if frame["label"] == "FAKE")
     if overall_verdict == "INCONCLUSIVE":
         summary = (
-            f"Video analysis is inconclusive because the frame votes and temporal similarity are too close "
-            f"to separate confidently."
+            f"Video analysis is inconclusive: whole-clip similarity favors {video_classification['verdict']}, "
+            f"but {fake_frame_count}/{len(frame_results)} sampled frames disagree strongly "
+            f"(merged fake score {merged_fake_score * 100:.1f}%)."
         )
     else:
-        summary = f"Video Verdict: {overall_verdict} (combined fake score: {combined_fake_score * 100:.2f}%)"
+        summary = (
+            f"Video predicted as {overall_verdict} with {overall_confidence * 100:.1f}% confidence. "
+            f"{fake_frame_count}/{len(frame_results)} frames flagged fake; "
+            f"merged fake score {merged_fake_score * 100:.1f}%."
+        )
     return {
         "verdict": overall_verdict,
         "confidence": overall_confidence,
-        "fake_probability": combined_fake_score,
+        "fake_probability": merged_fake_score,
         "risk_level": compute_risk_level(overall_verdict, overall_confidence),
         "summary": summary,
         "details": [
             {
                 "category": "Reference Similarity",
-                "finding": f"Frame-by-frame analysis performed.",
+                "finding": (
+                    f"Whole-clip match: {video_classification['verdict']} "
+                    f"(real dist {real_distance:.2f}, fake dist {fake_distance:.2f}). "
+                    f"Frame votes: {fake_frame_count}/{len(frame_results)} fake."
+                ),
                 "severity": "low" if overall_verdict == "REAL" else "high",
+            },
+            {
+                "category": "Nearest Matches",
+                "finding": "Closest references: " + ", ".join(
+                    f"{name} ({label}, {distance:.2f})"
+                    for distance, label, name in video_classification["nearest_neighbors"][:3]
+                ),
+                "severity": "low",
             },
             {
                 "category": "Temporal Stability",
