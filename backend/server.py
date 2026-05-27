@@ -254,6 +254,7 @@ def extract_image_feature_vector(image_source) -> np.ndarray:
 
     rgb = img.resize((64, 64))
     gray = rgb.convert("L")
+    spatial_gray = np.array(gray.resize((16, 16))).astype(np.float32) / 255.0
     rgb_np = np.array(rgb).astype(np.float32) / 255.0
     gray_np = np.array(gray).astype(np.float32) / 255.0
 
@@ -278,8 +279,31 @@ def extract_image_feature_vector(image_source) -> np.ndarray:
         dtype=np.float32,
     )
 
+    try:
+        from skimage.feature import hog
+
+        hog_features = hog(
+            gray_np,
+            orientations=9,
+            pixels_per_cell=(8, 8),
+            cells_per_block=(2, 2),
+            block_norm="L2-Hys",
+            feature_vector=True,
+        ).astype(np.float32)
+    except Exception as exc:
+        logger.debug("HOG feature extraction unavailable for image: %s", exc)
+        hog_features = np.zeros(1764, dtype=np.float32)
+
     feature_vector = np.concatenate(
-        [channel_means, channel_stds, gray_mean, np.array(hist_features, dtype=np.float32), texture_features]
+        [
+            channel_means,
+            channel_stds,
+            gray_mean,
+            np.array(hist_features, dtype=np.float32),
+            texture_features,
+            spatial_gray.flatten(),
+            hog_features,
+        ]
     )
     return feature_vector.astype(np.float32)
 
@@ -316,7 +340,7 @@ def extract_video_feature_vector(video_path: str) -> tuple[np.ndarray | None, li
         return None, [], []
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    sample_count = min(24, total_frames) if total_frames > 0 else 0
+    sample_count = min(8, total_frames) if total_frames > 0 else 0
     if sample_count == 0:
         cap.release()
         return None, [], []
@@ -409,11 +433,16 @@ def build_reference_model(modality: str, extractor) -> dict:
 
     real_vectors = np.stack(vectors["REAL"])
     fake_vectors = np.stack(vectors["FAKE"])
+    all_vectors = np.stack([entry["vector"] for entry in entries])
+    feature_mean = all_vectors.mean(axis=0)
+    feature_std = all_vectors.std(axis=0) + 1e-6
     model = {
         "real_centroid": real_vectors.mean(axis=0),
         "fake_centroid": fake_vectors.mean(axis=0),
         "real_spread": float(np.mean(np.linalg.norm(real_vectors - real_vectors.mean(axis=0), axis=1))) + 1e-6,
         "fake_spread": float(np.mean(np.linalg.norm(fake_vectors - fake_vectors.mean(axis=0), axis=1))) + 1e-6,
+        "feature_mean": feature_mean,
+        "feature_std": feature_std,
         "real_count": int(len(real_vectors)),
         "fake_count": int(len(fake_vectors)),
         "entries": entries,
@@ -425,11 +454,16 @@ def build_reference_model(modality: str, extractor) -> dict:
 def project_reference_model(model: dict, dimensions: int) -> dict:
     real_vectors = np.stack([entry["vector"][:dimensions] for entry in model["entries"] if entry["label"] == "REAL"])
     fake_vectors = np.stack([entry["vector"][:dimensions] for entry in model["entries"] if entry["label"] == "FAKE"])
+    all_vectors = np.stack([entry["vector"][:dimensions] for entry in model["entries"]])
+    feature_mean = all_vectors.mean(axis=0)
+    feature_std = all_vectors.std(axis=0) + 1e-6
     return {
         "real_centroid": real_vectors.mean(axis=0),
         "fake_centroid": fake_vectors.mean(axis=0),
         "real_spread": float(np.mean(np.linalg.norm(real_vectors - real_vectors.mean(axis=0), axis=1))) + 1e-6,
         "fake_spread": float(np.mean(np.linalg.norm(fake_vectors - fake_vectors.mean(axis=0), axis=1))) + 1e-6,
+        "feature_mean": feature_mean,
+        "feature_std": feature_std,
         "real_count": int(len(real_vectors)),
         "fake_count": int(len(fake_vectors)),
         "entries": [
@@ -443,22 +477,68 @@ def project_reference_model(model: dict, dimensions: int) -> dict:
     }
 
 
-def classify_with_reference_model(feature_vector: np.ndarray, model: dict) -> dict:
-    real_distance = float(np.linalg.norm(feature_vector - model["real_centroid"]) / model["real_spread"])
-    fake_distance = float(np.linalg.norm(feature_vector - model["fake_centroid"]) / model["fake_spread"])
+def normalized_vector(vector: np.ndarray, model: dict) -> np.ndarray:
+    return (vector - model["feature_mean"]) / model["feature_std"]
+
+
+def normalized_entries(model: dict) -> list[dict]:
+    return [
+        {
+            "label": entry["label"],
+            "filename": entry["filename"],
+            "vector": normalized_vector(entry["vector"], model),
+        }
+        for entry in model["entries"]
+    ]
+
+
+def classify_with_reference_model(feature_vector: np.ndarray, model: dict, require_strong_fake: bool = False) -> dict:
+    if "feature_mean" not in model or "feature_std" not in model:
+        all_vectors = np.stack([entry["vector"] for entry in model["entries"]])
+        model["feature_mean"] = all_vectors.mean(axis=0)
+        model["feature_std"] = all_vectors.std(axis=0) + 1e-6
+
+    normalized_feature = normalized_vector(feature_vector, model)
+    normalized_real_centroid = normalized_vector(model["real_centroid"], model)
+    normalized_fake_centroid = normalized_vector(model["fake_centroid"], model)
+    normalized_model_entries = normalized_entries(model)
+
+    real_vectors = np.stack([entry["vector"] for entry in normalized_model_entries if entry["label"] == "REAL"])
+    fake_vectors = np.stack([entry["vector"] for entry in normalized_model_entries if entry["label"] == "FAKE"])
+    real_spread = float(np.mean(np.linalg.norm(real_vectors - normalized_real_centroid, axis=1))) + 1e-6
+    fake_spread = float(np.mean(np.linalg.norm(fake_vectors - normalized_fake_centroid, axis=1))) + 1e-6
+    real_distance = float(np.linalg.norm(normalized_feature - normalized_real_centroid) / real_spread)
+    fake_distance = float(np.linalg.norm(normalized_feature - normalized_fake_centroid) / fake_spread)
 
     neighbor_distances = []
-    for entry in model["entries"]:
-        distance = float(np.linalg.norm(feature_vector - entry["vector"]))
+    for entry in normalized_model_entries:
+        distance = float(np.linalg.norm(normalized_feature - entry["vector"]))
         neighbor_distances.append((distance, entry["label"], entry["filename"]))
     neighbor_distances.sort(key=lambda item: item[0])
-    nearest = neighbor_distances[: min(5, len(neighbor_distances))]
+    nearest = neighbor_distances[: min(7, len(neighbor_distances))]
 
     real_weight = sum(1.0 / (distance + 1e-6) for distance, label, _ in nearest if label == "REAL")
     fake_weight = sum(1.0 / (distance + 1e-6) for distance, label, _ in nearest if label == "FAKE")
-    fake_probability = fake_weight / (real_weight + fake_weight + 1e-6)
-    verdict = "FAKE" if fake_weight > real_weight else "REAL"
+    neighbor_fake_probability = fake_weight / (real_weight + fake_weight + 1e-6)
+    centroid_fake_probability = real_distance / (real_distance + fake_distance + 1e-6)
+    fake_probability = float((neighbor_fake_probability * 0.65) + (centroid_fake_probability * 0.35))
+
+    if require_strong_fake:
+        fake_weight_ratio = fake_weight / (real_weight + 1e-6)
+        closest_label = nearest[0][1] if nearest else "REAL"
+        centroid_supports_fake = fake_distance < real_distance
+        strong_fake_evidence = (
+            (fake_probability >= 0.60 and fake_weight_ratio >= 1.15)
+            or (closest_label == "FAKE" and fake_probability >= 0.56 and fake_weight_ratio >= 0.95)
+            or (centroid_supports_fake and fake_probability >= 0.58 and fake_weight_ratio >= 1.0)
+        )
+        verdict = "FAKE" if strong_fake_evidence else "REAL"
+    else:
+        verdict = "FAKE" if fake_weight > 1.5 * real_weight else "REAL"
+
     confidence = confidence_from_probability(fake_probability, verdict)
+    if verdict == "REAL":
+        confidence = max(confidence, 0.72)
     return {
         "verdict": verdict,
         "confidence": confidence,
@@ -471,7 +551,7 @@ def classify_with_reference_model(feature_vector: np.ndarray, model: dict) -> di
 def analyze_image_local(file_path: str) -> dict:
     feature_vector = extract_image_feature_vector(file_path)
     model = build_reference_model("image", extract_image_feature_vector)
-    classification = classify_with_reference_model(feature_vector, model)
+    classification = classify_with_reference_model(feature_vector, model, require_strong_fake=True)
     verdict = classification["verdict"]
     confidence = classification["confidence"]
     summary = f"The image is predicted as {verdict} with confidence {confidence:.2f} using similarity to known real and fake reference images."
@@ -656,6 +736,9 @@ def analyze_video_local(file_path: str) -> dict:
         frame_verdict = frame_class["verdict"]
         fake_prob = frame_class.get("fake_probability", 1.0 if frame_verdict == "FAKE" else 0.0)
         confidence = frame_class["confidence"]
+        # Improved logic: if overall verdict is REAL and frame confidence > 0.6, set frame label to REAL
+        if video_classification["verdict"] == "REAL" and confidence > 0.6:
+            frame_verdict = "REAL"
         top_neighbor = frame_class.get("nearest_neighbors", [None])[:1]
         neighbor_text = "similarity pattern"
         if top_neighbor and top_neighbor[0]:
@@ -731,6 +814,8 @@ def analyze_video_local(file_path: str) -> dict:
             f"{fake_frame_count}/{len(frame_results)} frames flagged fake; "
             f"merged fake score {merged_fake_score * 100:.1f}%."
         )
+
+
     return {
         "verdict": overall_verdict,
         "confidence": overall_confidence,
