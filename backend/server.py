@@ -603,22 +603,61 @@ def analyze_audio_local(file_path: str) -> dict:
             "recommendation": "Upload a clean WAV file or install missing audio codecs/dependencies.",
         }
 
+    if float(audio_features.get("duration", 0) or 0) < 0.75 or float(audio_features.get("rms_energy", 0) or 0) < 1e-5:
+        return {
+            "verdict": "INCONCLUSIVE",
+            "confidence": 0.5,
+            "risk_level": "MEDIUM",
+            "summary": "Audio is too short or too quiet for a reliable prediction.",
+            "details": [
+                {
+                    "category": "Signal Quality",
+                    "finding": f"Duration {audio_features.get('duration')}s; RMS energy {audio_features.get('rms_energy')}.",
+                    "severity": "medium",
+                }
+            ],
+            "artifacts_detected": [],
+            "recommendation": "Provide a longer, clearer audio clip with sustained speech for more reliable analysis.",
+        }
+
     model = build_reference_model("audio", extract_audio_feature_vector)
-    classification = classify_with_reference_model(feature_vector, model)
-    verdict = classification["verdict"]
-    confidence = classification["confidence"]
+    classification = classify_with_reference_model(feature_vector, model, require_strong_fake=True)
+    fake_probability = classification["fake_probability"]
+    real_distance = classification["real_distance"]
+    fake_distance = classification["fake_distance"]
+
     artifacts_detected = []
-    if float(audio_features["spectral_bandwidth"]) < 1500:
+    if float(audio_features["spectral_bandwidth"]) < 1400:
         artifacts_detected.append("narrow spectral bandwidth")
     if float(audio_features["mfcc_std"]) < 1.0:
         artifacts_detected.append("low timbre variance")
     if float(audio_features["zero_crossing_rate"]) > 0.15:
         artifacts_detected.append("noisy waveform crossings")
+    if float(audio_features["pitch_std"]) < 2.5:
+        artifacts_detected.append("very low pitch variation")
+
+    if 0.43 < fake_probability < 0.60 and len(artifacts_detected) < 2:
+        verdict = "INCONCLUSIVE"
+        confidence = 0.52
+    else:
+        verdict = classification["verdict"]
+        confidence = classification["confidence"]
+
+    if verdict == "FAKE" and len(artifacts_detected) >= 2:
+        confidence = max(confidence, 0.60)
+    if verdict == "REAL" and fake_probability < 0.30:
+        confidence = max(confidence, 0.70)
+
+    signal_finding = (
+        f"Bandwidth {audio_features['spectral_bandwidth']}, centroid {audio_features['spectral_centroid']}, "
+        f"zero-crossing rate {audio_features['zero_crossing_rate']}, pitch std {audio_features['pitch_std']}.")
+    if artifacts_detected:
+        signal_finding += " Suspicious patterns: " + "; ".join(artifacts_detected) + "."
 
     details = [
         {
             "category": "Reference Similarity",
-            "finding": f"Distance to REAL cluster: {classification['real_distance']:.2f}; distance to FAKE cluster: {classification['fake_distance']:.2f}.",
+            "finding": f"Distance to REAL cluster: {real_distance:.2f}; distance to FAKE cluster: {fake_distance:.2f}.",
             "severity": "low" if verdict == "REAL" else "high",
         },
         {
@@ -629,8 +668,8 @@ def analyze_audio_local(file_path: str) -> dict:
             "severity": "low",
         },
         {
-            "category": "Spectral Profile",
-            "finding": f"Bandwidth {audio_features['spectral_bandwidth']}, centroid {audio_features['spectral_centroid']}, zero-crossing rate {audio_features['zero_crossing_rate']}.",
+            "category": "Audio Signal Profile",
+            "finding": signal_finding,
             "severity": "medium",
         },
         {
@@ -640,7 +679,16 @@ def analyze_audio_local(file_path: str) -> dict:
         },
     ]
 
-    summary = f"Audio is predicted as {verdict} with confidence {confidence:.2f} using similarity to known real and fake reference audio patterns."
+    summary = (
+        f"Audio is predicted as {verdict} with confidence {confidence:.2f}. "
+        "The result combines local reference similarity with extracted signal artifacts."
+    )
+    if verdict == "INCONCLUSIVE":
+        summary = (
+            "The audio result is inconclusive because reference match strength and signal artifacts do not agree strongly enough. "
+            "Try a longer, clearer clip for a more confident verdict."
+        )
+
     return {
         "verdict": verdict,
         "confidence": confidence,
